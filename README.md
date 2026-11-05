@@ -40,12 +40,14 @@ v0.4 guards all three layers:
 | Layer | Behaviour |
 | --- | --- |
 | Node half | Reads `pending/update-info.json` and compares its version with the **installed** build (parsed from `<app>\resources\app.asar`); only a strictly newer pending version answers **409 `update-pending`** |
-| Helper | Re-checks the marker immediately before killing (covers "confirmed, then the download finished"), and aborts instead of killing |
+| Helper | Re-checks the marker immediately before killing (covers "confirmed, then the download finished") using the **same version-aware rule** — it aborts only for a genuinely newer build |
 | Panel | Shows a warning and disables the button, pointing at the official install |
 
 > **Fixed in v0.4.2**: `electron-updater` never deletes `pending\update-info.json` after a successful install, so "marker present" does not mean "update waiting". v0.4.0/v0.4.1 answered 409 on the bare file and left the button greyed out forever after an upgrade. The guard is now version-aware: `pending ≤ installed` is treated as a leftover (`status.pendingUpdate.stale === true`) and the restart is allowed.
 
 > **Fixed in v0.4.8**: the button went permanently grey after the 0.2.1-rc.5 update even though rc.5 was already installed. `readAppVersion()` assumed the asar data section starts at `16 + headerSize` rounded up to an 8-byte boundary, but that padding belongs to the packer: rc.3's header happened to be 8-aligned (so the formula was accidentally right) while rc.5's is `headerSize % 8 === 4` and its data still starts at exactly `16 + headerSize`. Every read was 4 bytes off, `JSON.parse` failed, and the version silently became `null`. The reader now probes `16 + headerSize`, `8 + pickleLength` and a ±8 neighbourhood, taking the first base that yields a real version. `stale` also became tri-state — `true` leftover, `false` genuinely newer, `null` could-not-compare — and only `false` blocks a restart; `null` warns in the panel and the host log. A version we cannot read must never be able to brick the button.
+
+> **Fixed in v0.4.9**: every restart was a silent no-op — the app stayed open and the helper log ended in `aborting: pending update marker appeared`. v0.4.2 made only the **Node half** version-aware; the detached helper kept the old "marker file exists → abort" guard and killed the restart on the same leftover marker the Node half had just classified as stale (measured: `ignoring stale update marker: pending v0.2.1-rc.5 <= installed v0.2.1-rc.5`, then abort 380 ms later). Both halves now share one implementation in `lib/app-version.cjs` and abort only when the marker names a build strictly newer than the installed one; the helper also evaluates the guard in `--dry-run`, after its arm delay.
 
 Opt out (not recommended): `POST /quick-restart/api/restart` with `{"force":true}`.
 

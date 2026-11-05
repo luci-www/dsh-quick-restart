@@ -38,7 +38,7 @@ v0.4 在三层都加了保护，插件不会再 sabotage 升级：
 | 层 | 行为 |
 |---|---|
 | Node 半进程 | 启动 helper 前读 `pending/update-info.json`，并把里面的版本号和**当前安装版本**（直接读 `<app>\resources\app.asar`）比较：只有 pending **严格更新**时才返回 **409 `update-pending`** |
-| helper | 临杀前再检查一次该标记（防止「点了已确认 → 下载刚好完成」的竞态），命中就直接中止、不杀 |
+| helper | 临杀前再检查一次该标记（防止「点了已确认 → 下载刚好完成」的竞态），但用的是**同一套版本判断**：只有标记指向**严格更新的版本**才中止 |
 | 面板 | 顶部显示黄色警告条 + 禁用按钮，明确告诉你用官方升级 |
 
 > **v0.4.2 修正**：`electron-updater` 在安装成功后**不会**删除 `pending\update-info.json`，所以「有标记」不等于「有更新待安装」。早期版本只看到文件就 409，会导致升级明明已经完成、按钮却永久变灰。现在按版本号判断：`pending ≤ 已安装` 视为残留标记，自动放行（`status.pendingUpdate.stale === true`）。
@@ -46,6 +46,8 @@ v0.4 在三层都加了保护，插件不会再 sabotage 升级：
 > **v0.4.3 修正**：读 `app.asar` 时 Host 运行在 `ELECTRON_RUN_AS_NODE=1` 下，Electron 的 fs 补丁会把任何 `*.asar` 当成「压缩包里的目录」，`openSync(app.asar, "r")` 直接抛 `ENOENT, not found in …app.asar` —— 于是版本号读成 `null`，守卫又变得保守（继续 409）。现在读取期间临时设 `process.noAsar = true` 绕过该补丁，并在真实 Host 运行时下验证：`currentVersion = 0.2.1-rc.3`、`stale = true`、重启返回 200。
 
 > **v0.4.8 修正**：`readAppVersion()` 原先假定 asar 数据区起点是 `16 + headerSize` 再向上取整到 8 字节边界。这个补齐字节是打包器写进归档的，**不一定**等于 `headerSize % 8` 的余数：rc.3 的 header 恰好 8 对齐所以旧公式碰巧正确，rc.5 的 header 余 4、数据区却正好起于 `16 + headerSize`，于是每次读都偏 4 字节、`JSON.parse` 失败、版本号静默变成 `null`。现在按 `16 + headerSize`、`8 + pickle 长度` 等候选基点各试 ±8 邻域，取第一个能解析出版本号的偏移。同时把 `pendingUpdate().stale` 改成三态：`true` = 残留标记、`false` = 确实更新、`null` = 读不到已安装版本。只有 `false` 会拦截重启，`null` 只在面板和日志里警告——读不到的版本号不能有本事把按钮永久按死。
+
+> **v0.4.9 修正**：每次点重启都是**静默空转**——App 不关、按钮像没反应，helper 日志最后一行是 `aborting: pending update marker appeared`。v0.4.2 只让 **Node 半进程**变成版本感知，而独立进程的 helper 仍在用旧的「标记文件存在就中止」判断，于是 Node 半刚判定为残留标记（日志：`ignoring stale update marker: pending v0.2.1-rc.5 <= installed v0.2.1-rc.5`）、launch 完 helper，helper 380ms 后又被同一个残留标记挡回去。现在两边共用 `lib/app-version.cjs` 一份实现，只有标记指向**严格更新的版本**才中止；helper 在 `--dry-run` 下也会（在 arm delay 之后）走同一套判断并打印结论，便于演练验证。
 
 需要强制绕过时（不推荐）：`POST /quick-restart/api/restart`，body 传 `{"force":true}`。
 

@@ -5,6 +5,41 @@ file — see the git history. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions are plain semver and
 there is no `Unreleased` section (work lands on a version bump).
 
+## 0.4.9 — 2026-11-05
+
+### Fixed
+
+- **Every restart was a silent no-op: the app stayed open and the helper aborted.**
+  v0.4.2 taught the Host half to compare the updater's marker against the
+  installed build (electron-updater leaves `pending\update-info.json` behind
+  after a successful install, describing the build that is already running), but
+  the detached helper's own last-moment guard still ran the old
+  `fs.existsSync(PENDING_MARKER)` check and aborted on that same leftover file.
+  Measured 2026-11-05: the spawn log said
+  `ignoring stale update marker: pending v0.2.1-rc.5 <= installed v0.2.1-rc.5`
+  and launched the helper, which 380 ms later logged
+  `aborting: pending update marker appeared (...); leaving the app for the
+  official install flow` and returned — the button looked alive and did nothing.
+  Both halves now share one implementation, `lib/app-version.cjs`, so the verdict
+  can no longer drift between them; the helper aborts only when the marker names
+  a build strictly newer than the installed one (`shouldAbortForPendingUpdate`).
+- The helper now evaluates the guard after its arm delay and in `--dry-run`, so a
+  rehearsal logs exactly the decision a real run would make (previously dry-run
+  returned before the guard was reached).
+
+### Changed
+
+- `readAppVersion`, `compareVersion` and `pendingUpdate` moved from
+  `lib/index.js` to `lib/app-version.cjs` and are still re-exported from
+  `lib/index.js`. `pendingUpdate` now takes the marker path explicitly
+  (`pendingUpdate(markerPath, exePath)`) because the helper receives it as
+  `--pending-marker` instead of deriving it from `LOCALAPPDATA`.
+- `scripts/test-update-guard.mjs` now covers the shared module — leftover marker
+  allowed, newer marker blocked, unreadable marker fails open — plus source-level
+  checks that the helper requires the shared module, uses
+  `shouldAbortForPendingUpdate`, checks the guard before its dry-run return, and
+  never regains the existence-only check.
+
 ## 0.4.8 — 2026-10-30
 
 ### Fixed
