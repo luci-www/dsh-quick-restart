@@ -28,7 +28,7 @@ this.updater.autoInstallOnAppQuit = false;   // ← 关键
 
 也就是说**下载完的更新不会在退出时自动安装**，安装只有一条路：应用内「立即安装并重启」→ `beforeRestart()` → `host.updateTasks("lock")`（这一刻起所有 HTTP 请求都会被回 **503**）→ 关窗 → `host.stop(true)` **要求干净退出** → `updater.quitAndInstall(true, true)`。
 
-而本插件的重启是 `taskkill /F /T` 强杀：它绕过了整条官方流程，所以
+而本插件是直接强杀全部应用进程来重启：它绕过了整条官方流程，所以
 
 - 待安装的更新会一直躺在 `…\@deepseek-aidsh-desktop-updater\pending\` 里装不上；
 - 如果强杀恰好落在官方安装窗口内，`host.stop(true)` 的干净退出契约被破坏，官方升级直接失败（`stop-failed`），并且鉴权锁会让之后一段时间所有请求都是 503。
@@ -83,21 +83,21 @@ Copy-Item -Recurse dsh-quick-restart "$env:USERPROFILE\.dsh\profiles\desktop\nod
 
 ```
 Client (web)  ──POST /quick-restart/api/restart──▶  Node 半进程 (cordis 插件, Host 子进程)
-                                                        │ 写 launcher.cmd + spawn PowerShell
+                                                        │ CreateProcessW + CREATE_BREAKAWAY_FROM_JOB
                                                         ▼
-                                              WMI Win32_Process.Create
-                                                        │ 父进程改为 WmiPrvSE.exe
+                                              restart-helper.cjs（DSH runtime 的 node.exe）
+                                                        │ 已在 Job Object 之外
                                                         ▼
-                                              restart-helper.cjs（Electron exe 以 Node 模式运行）
-                                              强杀全部应用进程 → spawn(detached) 重启 exe
+                                              Win32 枚举进程 → TerminateProcess 全部应用进程
+                                              → spawn(detached) 重启 exe
 ```
 
 几个实测得出的关键设计（详细原因见源码注释）：
 
-1. **不能用分离式 PowerShell**：Windows PowerShell 5.1 在无控制台的 detached 模式下启动即静默退出（~70ms，什么都不做）。
-2. **必须逃出 Job Object**：DSH 全部进程（main/GPU/renderer/Host）都在 Job Object 里，普通子进程会随应用被杀。WMI `Win32_Process.Create` 把新进程挂到 `WmiPrvSE.exe` 下，正好在 Job 外。
-3. **用 `process.execPath` + `ELECTRON_RUN_AS_NODE=1`** 跑 helper（这正是 DSH 启动自己 Host 子进程的方式），重启时再删掉该变量拉起真正的 GUI。
-4. **强杀优于优雅关闭**：taskkill 的 WM_CLOSE 对 Electron 子进程一律无效（"只能强制终止"），所以直接 `taskkill /F /T` 全部 PID 一次搞定。
+1. **必须逃出 Job Object**：DSH 全部进程（main/GPU/renderer/Host）都在 Job Object 里，普通子进程会随应用被杀。该 Job 允许 breakaway，所以 Host 通过 DSH 自带的 koffi 调用 `CreateProcessW` + `CREATE_BREAKAWAY_FROM_JOB` 启动 helper（实测：调用方在 Job 内、子进程在 Job 外），不再需要 `.cmd`、PowerShell 或 WMI。
+2. **用 runtime 的 `node.exe` 跑 helper**（DSH 安装目录 `resources/runtime/primary-runtime/.../node.exe`），重启时再删掉 `ELECTRON_RUN_AS_NODE` 拉起真正的 GUI。
+3. **直接 Win32 API 枚举与结束进程**：用 `EnumProcesses` / `QueryFullProcessImageNameW` 找到应用镜像的全部 PID，用 `TerminateProcess` 逐个结束，不再调用 `tasklist` / `taskkill`。
+4. **强杀优于优雅关闭**：WM_CLOSE 对 Electron 子进程一律无效（"只能强制终止"）。
 5. **重启时必须删除 `ELECTRON_RUN_AS_NODE`**，否则应用会以纯 Node 模式启动、无窗口。
 6. **webServer 必须模块级注册**：用 `ctx.inject(["webServer"], cb)` 这种回调式注入时，cb 收到的是子 ctx 而非 service，路由根本挂不上，POST 会落到 SPA fallback 返回 **405**。正确写法是模块级 `const inject = ["webServer"]` + `ctx.effect(() => ctx.webServer.register(...))`。
 
@@ -159,9 +159,9 @@ Host 侧（`_host_index.js`）确实照做了：`shutdown.shutdown(0)` → 发 `
 
 日志（均在 `%TEMP%`）：
 
-- `dsh-quick-restart-spawn.log` — 每次重启请求、launcher 写入与 WMI 启动结果
-- `dsh-quick-restart-helper.log` — 重启守护进程的完整流程（杀进程 → 重启 → 验证）
-- `dsh-quick-restart-launch.log` — launcher 的 stdout/stderr
+- `dsh-quick-restart-spawn.log` — 每次重启请求与原生启动结果
+- `dsh-quick-restart-helper.log` — 重启守护进程的完整流程（枚举/杀进程 → 重启 → 验证）
+- `dsh-quick-restart-launch.log` — 旧版 launcher 遗留路径（新流程不再写入）
 
 HTTP 接口（POST）：
 
@@ -198,7 +198,7 @@ HTTP 接口（POST）：
 
 ## 已知限制
 
-- 仅支持 Windows（强杀/重启逻辑依赖 `taskkill`、WMI 与 Job Object 语义）。
+- 仅支持 Windows（强杀/重启逻辑依赖 Win32 进程 API、Job Object 语义，以及 DSH 自带的 koffi 与 runtime `node.exe`）。
 - 插件管理只覆盖官方清单标为 `removable` 的 bundle；贡献受保护核心模块的包与本插件自身不可关闭（官方设计，见上）。
 - 若 DSH 未来修改进程模型（Job Object、进程名）或更新流程，需要同步更新 helper 与待更新检测。
 - 本插件无法执行官方升级：`autoInstallOnAppQuit = false` 时安装只能由 Electron 主进程的 `quitAndInstall` 完成。

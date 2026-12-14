@@ -5,6 +5,24 @@ file — see the git history. Format loosely follows
 [Keep a Changelog](https://keepachangelog.com/); versions are plain semver and
 there is no `Unreleased` section (work lands on a version bump).
 
+## 0.5.0 — 2026-12-15
+
+### Changed
+
+- **Restart no longer uses a `.cmd` launcher, PowerShell, WMI, tasklist or taskkill.**
+  The Host now starts `lib/restart-helper.cjs` with the DSH runtime's `node.exe`
+  through native `CreateProcessW` + `CREATE_BREAKAWAY_FROM_JOB`, using the koffi
+  module already shipped by DSH. The helper enumerates the app image's processes
+  with `EnumProcesses` / `QueryFullProcessImageNameW` and terminates them with
+  `TerminateProcess` (new `lib/win32-native.cjs`). The job allows breakaway, so
+  the helper survives the app's exit; if the native launcher is unavailable the
+  existing direct detached-spawn fallback is still used.
+- The helper now aborts instead of relaunching when it cannot load the native
+  API, cannot enumerate processes, or cannot confirm that all old app processes
+  have exited, avoiding a second app instance next to a live one.
+- Status returns `launcher`, `runtime` and `koffi` fields describing the native
+  launch path.
+
 ## 0.4.9 — 2026-11-05
 
 ### Fixed

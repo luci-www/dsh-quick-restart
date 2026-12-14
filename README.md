@@ -30,7 +30,7 @@ this.updater.autoInstallOnAppQuit = false;   // ← the key line
 
 A downloaded update is therefore **never installed on quit**. The only install path is the in-app flow: `beforeRestart()` → `host.updateTasks("lock")` (from that moment every HTTP request answers a bare **503**) → close the window → `host.stop(true)` which **requires a clean Host exit** → `updater.quitAndInstall(true, true)`.
 
-This plugin restarts with `taskkill /F /T`, which bypasses that entire flow, so:
+This plugin restarts and kills every app process itself, which bypasses that entire flow, so:
 
 - a pending update stays in `…\@deepseek-aidsh-desktop-updater\pending\` forever;
 - a kill landing inside the official install window breaks the clean-exit contract → `stop-failed`, and the admission lock keeps answering 503 afterwards.
@@ -92,12 +92,13 @@ dsh plugin --profile desktop add dsh-quick-restart
 
 ## How it works
 
-The web client posts to `/quick-restart/api/restart`. The Node half (a cordis plugin running in the DSH Host child process) writes a launcher script and asks WMI `Win32_Process.Create` to start a detached restart helper **outside the app's Job Object** (every DSH process sits in one, so a plainly spawned helper would die with the app). The helper — the Electron binary running in Node mode via `ELECTRON_RUN_AS_NODE=1` — force-kills every app process and relaunches the exe without that variable.
+The web client posts to `/quick-restart/api/restart`. The Node half (a cordis plugin running in the DSH Host child process) starts a detached restart helper **outside the app's Job Object** (every DSH process sits in one, so a plainly spawned helper would die with the app). It calls native `CreateProcessW` with `CREATE_BREAKAWAY_FROM_JOB` through the koffi module that DSH already ships, and runs the helper with the runtime's `node.exe`. The helper enumerates every app process with Win32 APIs, terminates them with `TerminateProcess`, and relaunches the exe without `ELECTRON_RUN_AS_NODE`. No `.cmd` launcher, PowerShell, WMI, tasklist or taskkill is involved.
 
 Key measured facts behind the design (details in source comments):
 
+- The app's Job Object allows breakaway (`BREAKAWAY_OK`), so `CREATE_BREAKAWAY_FROM_JOB` keeps the helper alive after the app is killed (measured: caller in-job, child out-of-job).
 - Detached Windows PowerShell 5.1 exits silently without a console — it cannot be the restart vehicle.
-- `taskkill`'s WM_CLOSE never terminates Electron children; a single `taskkill /F /T` over all PIDs is both correct and fastest.
+- WM_CLOSE never terminates Electron children; `TerminateProcess` over every enumerated app PID is direct and needs no console tool.
 - `ELECTRON_RUN_AS_NODE` must be stripped from the relaunch environment or the app boots as a headless Node process.
 
 ## HTTP API
@@ -106,7 +107,7 @@ Key measured facts behind the design (details in source comments):
 | --- | --- | --- |
 | POST | `/quick-restart/api/restart` | Trigger the restart (`{ "dryRun": true }` rehearses; `{ "force": true }` bypasses the pending-update guard) |
 | POST | `/quick-restart/api/status` | Status: exe path, helper presence, `pendingUpdate` |
-| POST | `/quick-restart/api/logs` | Tails of the spawn, helper and launcher logs |
+| POST | `/quick-restart/api/logs` | Tails of the spawn and helper logs (plus the legacy launcher log path) |
 | POST | `/quick-restart/api/plugins` | Installed bundles: `name`, `enabled`, `removable`, `readOnlyReason`, `error`, `self`, plus counts |
 | POST | `/quick-restart/api/set-plugin` | Switch one bundle: `{ "name": "dsh-better-sidebar", "enabled": false }` |
 | POST | `/quick-restart/api/set-plugins` | Switch many at once: `{ "names": ["…"], "enabled": false }` (max 200 per call, applied strictly one at a time) |
